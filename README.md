@@ -43,6 +43,14 @@ bun run --cwd web test:e2e
 
 Go 테스트는 실제 PostgreSQL에 같은 PUT 50개를 동시에 보내 한 건만 저장되는지 확인한다. Playwright 테스트는 직원과 감독자 브라우저를 따로 띄워 위 데모 흐름을 그대로 돌린다.
 
+응답 유실과 자동 재전송만 확인하려면 [프로젝트 검증 스킬](.agents/skills/verify-offline-inspection-board/SKILL.md)에서 테스트 DB와 Chromium을 준비한 뒤 실행한다.
+
+```sh
+bun run --cwd web test:e2e inspection.spec.ts -g '저장 직후 응답이 끊겨도 재시도한 점검 한 건만 보드에 접수된다'
+```
+
+앱이 같은 ID로 다시 보내면 DB와 감독자 보드에 한 건이 남고 최초 접수 시각이 유지된다. 증거를 남기는 명령과 정리 절차는 스킬에 있다.
+
 ## 범위
 
 사진 첨부, 설비별 체크리스트, 앱이 닫혀 있는 동안의 백그라운드 전송은 만들지 않았다. 브라우저 테스트는 Chromium에서만 돌렸다.

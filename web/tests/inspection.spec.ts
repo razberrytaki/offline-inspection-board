@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { expect } from '@playwright/test';
+import type { Row } from '../src/lib/board';
+import type { FaultState } from '../src/lib/faults';
 import { test } from './fixtures';
 import { boardRow, openBoard } from './supervisor';
 import { inspectionPut, login, memo, ownRecords, pendingCount, readLocalRecords, savePump, selectAbnormalPump, submitPump } from './field';
@@ -84,7 +87,9 @@ test('이상 결과의 빈 메모에 오류를 표시하고 기록을 저장하�
   await expect(page.getByRole('region', { name: '내 기록' }).getByRole('listitem')).toHaveCount(0);
 });
 
-test('저장 직후 응답이 끊겨도 재시도한 점검 한 건만 보드에 접수된다', async ({ page, context, browser, baseURL }) => {
+test('저장 직후 응답이 끊겨도 재시도한 점검 한 건만 보드에 접수된다', async ({
+  page, context, browser, baseURL
+}, testInfo) => {
   const supervisorContext = await browser.newContext({ baseURL });
   try {
     const supervisor = await openBoard(supervisorContext);
@@ -93,13 +98,61 @@ test('저장 직후 응답이 끊겨도 재시도한 점검 한 건만 보드에
     const note = '냉각수 펌프 응답 유실 ' + randomUUID();
     await page.goto('/');
     await login(page, 'worker-1');
+
+    async function readFaults(): Promise<FaultState> {
+      const response = await page.request.get('/api/dev/faults');
+      await expect(response).toBeOK();
+      return response.json();
+    }
+    const before = await readFaults();
+
     await context.setOffline(true);
     await expect(page.getByText('오프라인', { exact: true })).toBeVisible();
     await savePump(page, note);
     const row = ownRecords(page).getByRole('listitem');
     await expect(row.getByText('전송 대기')).toBeVisible();
+    await expect(pendingCount(page)).toHaveText('1건');
 
     const [record] = await readLocalRecords(page);
+    expect(record.sync).toEqual({ kind: 'pending' });
+    const received = boardRow(supervisor, record.id);
+    await expect(received).toHaveCount(0);
+
+    async function readReception() {
+      const { inspectionCount, log } = await readFaults();
+      const board = await supervisor.request.get('/api/board');
+      await expect(board).toBeOK();
+      const rows: Row[] = await board.json();
+      return {
+        inspectionCount,
+        attempts: log.filter(({ id }) => id === record.id),
+        rows: rows.filter(({ rootId }) => rootId === record.id)
+      };
+    }
+    let firstReception: Awaited<ReturnType<typeof readReception>> | undefined;
+    await page.exposeFunction('captureFirstReception', async () => {
+      firstReception ??= await readReception();
+    });
+    const path = '/api/inspections/' + record.id;
+    const fetchCalls = await page.evaluateHandle((path) => {
+      const calls: { phase: 'called' | 'rejected'; path: string; body?: string | null }[] = [];
+      const capture = (window as typeof window & { captureFirstReception: () => Promise<void> }).captureFirstReception;
+      const fetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        if (input !== path || init?.method !== 'PUT') return fetch(input, init);
+        calls.push({ phase: 'called', path, body: typeof init.body === 'string' ? init.body : null });
+        try {
+          return await fetch(input, init);
+        } catch (error) {
+          calls.push({ phase: 'rejected', path });
+          // 실제 fetch의 실패를 앱에 넘기기 전에 읽기 전용으로 최초 접수를 확인한다.
+          await capture();
+          throw error;
+        }
+      };
+      return calls;
+    }, path);
+
     const fault = await page.request.post('/api/dev/faults', { data: { dropAfterCommit: 1 } });
     expect(fault.status()).toBe(204);
 
@@ -110,22 +163,43 @@ test('저장 직후 응답이 끊겨도 재시도한 점검 한 건만 보드에
     await context.setOffline(false);
     const [failedRequest, receipt] = await Promise.all([dropped, replayed]);
     expect(failedRequest.postData()).toBe(JSON.stringify(record.payload));
+    expect(new URL(failedRequest.url()).pathname).toBe(path);
+    expect(receipt.url()).toBe(failedRequest.url());
     expect(receipt.request().postData()).toBe(failedRequest.postData());
     await expect(row.getByText('동기화 완료')).toBeVisible();
     await expect(pendingCount(page)).toHaveText('0건');
 
-    const received = boardRow(supervisor, record.id);
     await expect(received).toHaveCount(1);
     await expect(received).toContainText(note);
     await expect(received).toContainText('P-12 냉각수 펌프');
     await expect(received).toContainText('이상');
-    expect(reloads).toBe(0);
-    const board = await supervisor.request.get('/api/board');
-    await expect(board).toBeOK();
-    const rows: { rootId: string }[] = await board.json();
-    expect(rows.filter((row) => row.rootId === record.id)).toEqual([
+    const finalReception = await readReception();
+    const calls = await fetchCalls.jsonValue();
+    const replayReceipt = await receipt.json();
+    const [synced] = await readLocalRecords(page);
+    const boardReceivedAt = await received.getByRole('cell').last().locator('time').getAttribute('datetime');
+    await writeFile(testInfo.outputPath('offline-sync.json'), JSON.stringify({
+      id: record.id, pending: record.sync, calls,
+      network: { failure: failedRequest.failure()?.errorText, retryStatus: receipt.status(), replayReceipt },
+      beforeCount: before.inspectionCount, firstReception, finalReception,
+      synced: synced.sync, supervisor: { rowCount: await received.count(), receivedAt: boardReceivedAt, reloads }
+    }, null, 2) + '\n');
+
+    const called = { phase: 'called', path, body: JSON.stringify(record.payload) };
+    expect(calls).toEqual([called, { phase: 'rejected', path }, called]);
+    expect(firstReception?.attempts.map(({ outcome }) => outcome)).toEqual(['dropped']);
+    expect(firstReception?.inspectionCount).toBe(before.inspectionCount + 1);
+    expect(finalReception.attempts.map(({ outcome }) => outcome)).toEqual(['dropped', 200]);
+    expect(finalReception.inspectionCount).toBe(before.inspectionCount + 1);
+    expect(finalReception.rows).toEqual([
       expect.objectContaining({ equipmentId: 'P-12', result: 'abnormal', memo: note })
     ]);
+    expect(finalReception.rows).toEqual(firstReception?.rows);
+    const { receivedAt } = finalReception.rows[0];
+    expect(replayReceipt).toEqual({ id: record.id, receivedAt });
+    expect(synced.sync).toEqual({ kind: 'synced', receivedAt });
+    expect(boardReceivedAt).toBe(receivedAt);
+    expect(reloads).toBe(0);
   } finally {
     await supervisorContext.close();
   }
